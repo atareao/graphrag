@@ -34,6 +34,14 @@ pub struct GraphRagConfig {
     pub notes_dir: String,
     /// Número de hilos para procesamiento paralelo (build)
     pub num_threads: usize,
+    /// Proveedor LLM: `"ollama"` (local) u `"openai"` (API compatible OpenAI)
+    pub provider: String,
+    /// URL base del API compatible OpenAI (obligatoria si `provider = "openai"`)
+    pub base_url: String,
+    /// URL base del endpoint de embeddings (vacío = usar `base_url`)
+    pub embed_base_url: String,
+    /// Nombre de la variable de entorno que contiene la API key
+    pub api_key_env: String,
 }
 
 impl Default for GraphRagConfig {
@@ -49,6 +57,10 @@ impl Default for GraphRagConfig {
             alpha: 0.7,
             notes_dir: String::new(),
             num_threads: 4,
+            provider: "ollama".into(),
+            base_url: String::new(),
+            embed_base_url: String::new(),
+            api_key_env: "OPENAI_API_KEY".into(),
         }
     }
 }
@@ -99,6 +111,18 @@ notes_dir = ""
 
 # Number of parallel threads for build (NER workers)
 num_threads = 4
+
+# Proveedor LLM: "ollama" (local) u "openai" (API compatible OpenAI)
+provider = "ollama"
+
+# URL base del API compatible OpenAI (obligatoria si provider = "openai")
+base_url = ""
+
+# Vacío = usar base_url; para el servidor de embeddings dedicado
+embed_base_url = ""
+
+# Nombre de la variable de entorno con la API key (nunca la clave en claro)
+api_key_env = "OPENAI_API_KEY"
 "#;
         std::fs::write(&path, content).unwrap_or_else(|e| {
             log::warn!("No se pudo escribir configuración por defecto: {}", e);
@@ -193,6 +217,42 @@ depth = 3
         assert_eq!(cfg.depth, 3);
         // Los valores no especificados deben tener los defaults de serde(default)
         assert_eq!(cfg.embed_model, "bge-m3:latest");
+    }
+
+    #[test]
+    fn test_parse_toml_openai_provider() {
+        let toml_str = r#"
+provider = "openai"
+base_url = "http://127.0.0.1:9292/v1"
+embed_base_url = "http://127.0.0.1:9093/v1"
+api_key_env = "MI_CLAVE_OPENAI"
+"#;
+        let cfg: GraphRagConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.provider, "openai");
+        assert_eq!(cfg.base_url, "http://127.0.0.1:9292/v1");
+        assert_eq!(cfg.embed_base_url, "http://127.0.0.1:9093/v1");
+        assert_eq!(cfg.api_key_env, "MI_CLAVE_OPENAI");
+    }
+
+    #[test]
+    fn test_parse_toml_without_provider_uses_defaults() {
+        let toml_str = r#"
+db = "otra.db"
+"#;
+        let cfg: GraphRagConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.provider, "ollama");
+        assert_eq!(cfg.base_url, "");
+        assert_eq!(cfg.embed_base_url, "");
+        assert_eq!(cfg.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn test_default_config_provider_fields() {
+        let cfg = GraphRagConfig::default();
+        assert_eq!(cfg.provider, "ollama");
+        assert_eq!(cfg.base_url, "");
+        assert_eq!(cfg.embed_base_url, "");
+        assert_eq!(cfg.api_key_env, "OPENAI_API_KEY");
     }
 
     #[test]

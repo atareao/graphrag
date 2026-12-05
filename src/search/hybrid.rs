@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-use crate::embed::ollama::OllamaClient;
+use crate::embed::LlmClient;
 use crate::graph::expand::{self, Neighbor};
 use crate::search::filter::Filter;
 use crate::vector;
@@ -77,7 +77,7 @@ struct ChunkMeta {
 /// Motor de búsqueda híbrida: vectores (por chunks) + grafos de conocimiento
 pub struct HybridSearch {
     conn: Connection,
-    ollama: OllamaClient,
+    client: Box<dyn LlmClient>,
     // Vectores de chunks
     chunk_vecs: Vec<Vec<f32>>,
     chunk_meta: Vec<ChunkMeta>,
@@ -88,13 +88,13 @@ pub struct HybridSearch {
 
 impl HybridSearch {
     /// Crea un nuevo motor HybridSearch
-    pub fn new(db_path: &str, ollama: OllamaClient) -> Result<Self> {
+    pub fn new(db_path: &str, client: Box<dyn LlmClient>) -> Result<Self> {
         let conn = Connection::open(db_path)?;
         debug!("HybridSearch abierto: db={}", db_path);
 
         Ok(Self {
             conn,
-            ollama,
+            client,
             chunk_vecs: Vec::new(),
             chunk_meta: Vec::new(),
             loaded: false,
@@ -104,10 +104,10 @@ impl HybridSearch {
 
     /// Constructor internal para tests (usa conexión existente)
     #[cfg(test)]
-    fn new_internal(conn: Connection, ollama: OllamaClient) -> Result<Self> {
+    fn new_internal(conn: Connection, client: impl Into<Box<dyn LlmClient>>) -> Result<Self> {
         Ok(Self {
             conn,
-            ollama,
+            client: client.into(),
             chunk_vecs: Vec::new(),
             chunk_meta: Vec::new(),
             loaded: false,
@@ -123,7 +123,7 @@ impl HybridSearch {
             return Ok(cached.clone());
         }
 
-        let vec = self.ollama.embed(text)?;
+        let vec = self.client.embed(text)?;
         let preview: String = text.chars().take(40).collect();
         debug!(
             "Embedding generado: '{}'... ({}d, Ollama)",
@@ -727,7 +727,7 @@ impl HybridSearch {
         let embed_refs: Vec<&str> = embed_texts.iter().map(|s| s.as_str()).collect();
 
         // Batch embed via Ollama
-        let embeddings = self.ollama.batch_embed(&embed_refs)?;
+        let embeddings = self.client.batch_embed(&embed_refs)?;
 
         // Cargar chunks de la BD
         self.load_all_chunks()?;

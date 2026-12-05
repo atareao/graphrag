@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::db::keys::{node_key, note_key};
 use crate::db::schema;
-use crate::embed::ollama::OllamaClient;
+use crate::embed::{make_client, LlmConfig};
 use crate::vector;
 
 // ---------------------------------------------------------------------------
@@ -91,13 +91,13 @@ fn build_chunk_data(nota: &Nota, embedding_blob: Vec<u8>) -> ChunkData {
 /// use graphrag_seed::create_demo_db;
 /// create_demo_db("/tmp/demo.graphrag.db", "http://localhost:11434", "nomic-embed-text")?;
 /// ```
-pub fn create_demo_db(path: &str, ollama_url: &str, embed_model: &str) -> Result<()> {
+pub fn create_demo_db_with_llm(path: &str, llm: &LlmConfig) -> Result<()> {
     // Remove any pre-existing database so we start clean.
     remove_db_files(path);
 
     // Populate inside an inner function so the `Connection` is dropped
     // (closing the file) before we clean up on failure.
-    let result = create_demo_db_inner(path, ollama_url, embed_model);
+    let result = create_demo_db_inner(path, llm);
 
     if result.is_err() {
         // Never leave a partially-populated database on disk.
@@ -116,13 +116,13 @@ fn remove_db_files(path: &str) {
     let _ = std::fs::remove_file(format!("{path}-shm"));
 }
 
-/// Body of [`create_demo_db`], kept separate so the caller can drop the
-/// connection before removing a failed database file.
-fn create_demo_db_inner(path: &str, ollama_url: &str, embed_model: &str) -> Result<()> {
+/// Body of [`create_demo_db_with_llm`], kept separate so the caller can drop
+/// the connection before removing a failed database file.
+fn create_demo_db_inner(path: &str, llm: &LlmConfig) -> Result<()> {
     let conn = Connection::open(path).context("failed to open database")?;
     schema::init_db(&conn).context("failed to initialise schema")?;
 
-    let ollama = OllamaClient::new(ollama_url, embed_model);
+    let ollama = make_client(llm)?;
 
     // Wrap all inserts in a single transaction for performance.
     let tx = conn
@@ -567,6 +567,23 @@ fn create_demo_db_inner(path: &str, ollama_url: &str, embed_model: &str) -> Resu
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Shim para los tests existentes: construye un `LlmConfig` de Ollama a partir
+/// de URL/modelo y delega en [`create_demo_db_with_llm`].
+#[cfg(test)]
+pub fn create_demo_db(path: &str, ollama_url: &str, embed_model: &str) -> Result<()> {
+    let llm = LlmConfig {
+        provider: "ollama".to_string(),
+        base_url: String::new(),
+        embed_base_url: String::new(),
+        api_key_env: String::new(),
+        ollama_url: ollama_url.to_string(),
+        embed_model: embed_model.to_string(),
+        summary_model: String::new(),
+        ner_model: String::new(),
+    };
+    create_demo_db_with_llm(path, &llm)
+}
 
 #[cfg(test)]
 mod tests {

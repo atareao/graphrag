@@ -377,36 +377,22 @@ fn main() -> Result<()> {
             ner_model,
             ollama_url,
         } => {
-            let db = if db == "graphrag.db" { cfg.db } else { db };
             let repo = if repo == "." && !cfg.notes_dir.is_empty() {
                 cfg.notes_dir.clone()
             } else {
                 repo
             };
-            let embed_model = if embed_model == "nomic-embed-text" {
-                cfg.embed_model
+            let db = if db == "graphrag.db" {
+                cfg.db.clone()
             } else {
-                embed_model
+                db
             };
-            let ner_model = if ner_model == "llama3.2:3b" {
-                cfg.ner_model
-            } else {
-                ner_model
-            };
-            let ollama_url = if ollama_url == "http://localhost:11434" {
-                cfg.ollama_url
-            } else {
-                ollama_url
-            };
+            let mut llm = embed::LlmConfig::from_cli(&cfg, &ollama_url, &embed_model);
+            if ner_model != embed::DEFAULT_GEN_MODEL {
+                llm.ner_model = ner_model;
+            }
             debug!("Comando: build repo={}, db={}", repo, db);
-            cmd_build(
-                &repo,
-                &db,
-                &ollama_url,
-                &ner_model,
-                &embed_model,
-                cfg.num_threads,
-            )
+            cmd_build(&repo, &db, &llm, cfg.num_threads)
         }
         Commands::Search {
             query,
@@ -431,36 +417,14 @@ fn main() -> Result<()> {
             } else {
                 alpha
             };
-            let ollama_url = if ollama_url == "http://localhost:11434" {
-                &cfg.ollama_url
-            } else {
-                &ollama_url
-            };
-            let embed_model = if embed_model == "nomic-embed-text" {
-                &cfg.embed_model
-            } else {
-                &embed_model
-            };
-            let summary_model = cfg.summary_model.clone();
+            let llm = embed::LlmConfig::from_cli(&cfg, &ollama_url, &embed_model);
             debug!(
                 "Comando: search query='{}', k={}, depth={}",
                 query, k, depth
             );
             cmd_search(
-                &query,
-                db,
-                k,
-                depth,
-                alpha_val,
-                ollama_url,
-                embed_model,
-                &summary_model,
-                min_weight,
-                notes_only,
-                &filter,
-                answer,
-                &format,
-                no_content,
+                &query, db, k, depth, alpha_val, &llm, min_weight, notes_only, &filter, answer,
+                &format, no_content,
             )
         }
         Commands::Ask {
@@ -486,17 +450,10 @@ fn main() -> Result<()> {
             } else {
                 alpha
             };
-            let ollama_url = if ollama_url == "http://localhost:11434" {
-                &cfg.ollama_url
-            } else {
-                &ollama_url
-            };
-            let embed_model = if embed_model == "nomic-embed-text" {
-                &cfg.embed_model
-            } else {
-                &embed_model
-            };
-            let summary_model = model.unwrap_or_else(|| cfg.summary_model.clone());
+            let mut llm = embed::LlmConfig::from_cli(&cfg, &ollama_url, &embed_model);
+            if let Some(model) = model {
+                llm.summary_model = model;
+            }
             debug!("Comando: ask query='{}', k={}, depth={}", query, k, depth);
             cmd_ask(
                 &query,
@@ -504,13 +461,11 @@ fn main() -> Result<()> {
                 k,
                 depth,
                 alpha_val,
-                ollama_url,
-                embed_model,
+                &llm,
                 min_weight,
                 notes_only,
                 &filter,
                 communities,
-                &summary_model,
                 &format,
             )
         }
@@ -538,8 +493,9 @@ fn main() -> Result<()> {
         Commands::Graph { label, db, depth } => {
             let db = if db == "graphrag.db" { &cfg.db } else { &db };
             let depth = if depth == 2 { cfg.depth } else { depth };
+            let llm = embed::LlmConfig::from_graphrag(&cfg);
             debug!("Comando: graph label='{}', depth={}", label, depth);
-            cmd_graph(&label, db, depth)
+            cmd_graph(&label, db, depth, &llm)
         }
         Commands::Map { from, db, depth } => {
             let db = if db == "graphrag.db" { &cfg.db } else { &db };
@@ -556,11 +512,12 @@ fn main() -> Result<()> {
             no_content,
         } => {
             let db = if db == "graphrag.db" { &cfg.db } else { &db };
+            let llm = embed::LlmConfig::from_graphrag(&cfg);
             debug!(
                 "Comando: fts query='{}', limit={}, notes_only={}",
                 query, limit, notes_only
             );
-            cmd_fts(&query, db, limit, notes_only, &format, no_content)
+            cmd_fts(&query, db, limit, notes_only, &format, no_content, &llm)
         }
         Commands::Path {
             from,
@@ -578,18 +535,9 @@ fn main() -> Result<()> {
             embed_model,
         } => {
             let db = if db == "graphrag.db" { &cfg.db } else { &db };
-            let ollama_url = if ollama_url == "http://localhost:11434" {
-                &cfg.ollama_url
-            } else {
-                &ollama_url
-            };
-            let embed_model = if embed_model == "nomic-embed-text" {
-                &cfg.embed_model
-            } else {
-                &embed_model
-            };
+            let llm = embed::LlmConfig::from_cli(&cfg, &ollama_url, &embed_model);
             debug!("Comando: seed db={}", db);
-            cmd_seed(db, ollama_url, embed_model)
+            cmd_seed(db, &llm)
         }
         Commands::Reset { db } => {
             let db = if db == "graphrag.db" { &cfg.db } else { &db };
@@ -602,22 +550,14 @@ fn main() -> Result<()> {
             embed_model,
         } => {
             let db = if db == "graphrag.db" { &cfg.db } else { &db };
-            let ollama_url = if ollama_url == "http://localhost:11434" {
-                &cfg.ollama_url
-            } else {
-                &ollama_url
-            };
-            let embed_model = if embed_model == "nomic-embed-text" {
-                &cfg.embed_model
-            } else {
-                &embed_model
-            };
+            let llm = embed::LlmConfig::from_cli(&cfg, &ollama_url, &embed_model);
             debug!("Comando: mcp db={}", db);
-            mcp::run_server(db, ollama_url, embed_model, cfg.num_threads)
+            mcp::run_server(db, &llm, cfg.num_threads)
         }
         Commands::Stats { db } => {
             debug!("Comando: stats db={}", db.as_deref().unwrap_or(&cfg.db));
-            cmd_stats(db.as_deref().unwrap_or(&cfg.db))
+            let llm = embed::LlmConfig::from_graphrag(&cfg);
+            cmd_stats(db.as_deref().unwrap_or(&cfg.db), &llm)
         }
         Commands::Community { action } => match action {
             CommunityCommands::Detect { db, resolution } => {
@@ -631,22 +571,11 @@ fn main() -> Result<()> {
                 embed_model,
             } => {
                 let db = if db == "graphrag.db" { &cfg.db } else { &db };
-                let ollama_url = if ollama_url == "http://localhost:11434" {
-                    &cfg.ollama_url
-                } else {
-                    &ollama_url
-                };
-                let summary_model = if summary_model == "llama3.2:3b" {
-                    &cfg.summary_model
-                } else {
-                    &summary_model
-                };
-                let embed_model = if embed_model == "nomic-embed-text" {
-                    &cfg.embed_model
-                } else {
-                    &embed_model
-                };
-                cmd_community_summarize(db, ollama_url, summary_model, embed_model)
+                let mut llm = embed::LlmConfig::from_cli(&cfg, &ollama_url, &embed_model);
+                if summary_model != embed::DEFAULT_GEN_MODEL {
+                    llm.summary_model = summary_model;
+                }
+                cmd_community_summarize(db, &llm)
             }
             CommunityCommands::List {
                 db,
@@ -861,45 +790,67 @@ fn cmd_reset(db: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_build(
-    repo: &str,
-    db: &str,
-    ollama_url: &str,
-    ner_model: &str,
-    embed_model: &str,
-    num_threads: usize,
-) -> Result<()> {
+fn cmd_build(repo: &str, db: &str, llm: &embed::LlmConfig, num_threads: usize) -> Result<()> {
     println!("🔨 Construyendo grafo de conocimiento desde: {}", repo);
     println!("   Base de datos: {}", db);
     println!(
-        "   Ollama: {} (NER: {}, Embeddings: {})",
-        ollama_url, ner_model, embed_model
+        "   Backend: {} (NER: {}, Embeddings: {})",
+        llm.provider, llm.ner_model, llm.embed_model
     );
-
-    // Verificar Ollama
-    let ollama = embed::ollama::OllamaClient::new(ollama_url, embed_model);
-    if let Err(e) = ollama.health_check() {
-        eprintln!("⚠️  No se pudo conectar con Ollama: {}", e);
-        eprintln!("⚠️  Continuando de todas formas...");
+    if llm.provider == "ollama" {
+        println!("   Ollama: {}", llm.ollama_url);
     }
 
-    // Verificar modelo NER
-    let ner_check = embed::ollama::OllamaClient::new(ollama_url, ner_model);
-    if let Err(e) = ner_check.health_check() {
-        eprintln!("❌ Modelo NER '{}' no encontrado: {}", ner_model, e);
-        eprintln!("❌ El build continuará pero NO se extraerán entidades.");
-        eprintln!("💡 Solución: ollama pull {}", ner_model);
+    // Verificar el backend resuelto
+    match embed::make_client(llm) {
+        Ok(client) => {
+            if let Err(e) = client.health_check() {
+                eprintln!(
+                    "⚠️  No se pudo conectar con el backend '{}': {}",
+                    llm.provider, e
+                );
+                eprintln!("⚠️  Continuando de todas formas...");
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "⚠️  No se pudo crear el cliente del backend '{}': {}",
+                llm.provider, e
+            );
+            eprintln!("⚠️  Continuando de todas formas...");
+        }
     }
 
-    let stats =
-        graph::build::build_graph(repo, db, ollama_url, ner_model, embed_model, num_threads)?;
+    // Verificar modelo NER (solo tiene sentido con Ollama: comprueba que el
+    // modelo está descargado; la API OpenAI responde por todos sus modelos).
+    if llm.provider == "ollama" {
+        let ner_llm = llm.with_embed_model(&llm.ner_model);
+        match embed::make_client(&ner_llm) {
+            Ok(client) => {
+                if let Err(e) = client.health_check() {
+                    eprintln!(
+                        "❌ Modelo NER '{}' no encontrado en el backend '{}': {}",
+                        llm.ner_model, llm.provider, e
+                    );
+                    eprintln!("❌ El build continuará pero NO se extraerán entidades.");
+                    eprintln!("💡 Solución: ollama pull {}", llm.ner_model);
+                }
+            }
+            Err(e) => eprintln!(
+                "❌ No se pudo crear el cliente NER del backend '{}': {}",
+                llm.provider, e
+            ),
+        }
+    }
+
+    let stats = graph::build::build_graph_with_llm(repo, db, llm, num_threads)?;
     println!("\n{}", stats);
     Ok(())
 }
 
 /// Run a hybrid search. When `answer` is true, additionally generate a narrative
-/// RAG answer using `summary_model` (the configured generation model) as the
-/// Ollama generator; `embed_model` is used only for query embeddings.
+/// RAG answer using the resolved LLM backend (`llm.summary_model` for generation,
+/// `llm.embed_model` for query embeddings).
 #[allow(clippy::too_many_arguments)]
 fn cmd_search(
     query: &str,
@@ -907,9 +858,7 @@ fn cmd_search(
     k: usize,
     depth: i32,
     alpha: f64,
-    ollama_url: &str,
-    embed_model: &str,
-    summary_model: &str,
+    llm: &embed::LlmConfig,
     min_weight: Option<f64>,
     notes_only: bool,
     filter: &[String],
@@ -927,8 +876,9 @@ fn cmd_search(
             e
         })?;
 
-    let ollama = embed::ollama::OllamaClient::new(ollama_url, embed_model);
-    let mut hs = search::HybridSearch::new(db, ollama.clone())?;
+    let client = embed::make_client(llm)?;
+    let mut hs = search::HybridSearch::new(db, client)?;
+    let gen_client = embed::make_client(llm)?;
 
     if !matches!(format, OutputFormat::Json) {
         println!("\n🔍 Consulta: '{}'", query);
@@ -962,7 +912,7 @@ fn cmd_search(
         let conn = rusqlite::Connection::open(db)?;
         match crate::db::communities::load_all_community_embeddings(&conn) {
             Ok(embeddings) if !embeddings.is_empty() => {
-                if let Ok(query_vec) = ollama.embed(query) {
+                if let Ok(query_vec) = gen_client.embed(query) {
                     let mut community_sims: Vec<(f64, &str, &str)> = embeddings
                         .iter()
                         .map(|(_, emb, label, summary)| {
@@ -993,11 +943,11 @@ fn cmd_search(
 
         println!("\n🧠 GENERANDO RESPUESTA...\n{}", "─".repeat(50));
         match crate::community::search::answer_query(
-            &ollama,
+            gen_client.as_ref(),
             query,
             &results,
             &community_embeddings,
-            summary_model,
+            &llm.summary_model,
             &crate::community::search::AnswerOptions::default(),
         ) {
             Ok(answer) => {
@@ -1020,13 +970,11 @@ fn cmd_ask(
     k: usize,
     depth: i32,
     alpha: f64,
-    ollama_url: &str,
-    embed_model: &str,
+    llm: &embed::LlmConfig,
     min_weight: Option<f64>,
     notes_only: bool,
     filter: &[String],
     communities: usize,
-    summary_model: &str,
     format: &OutputFormat,
 ) -> Result<()> {
     // Parse filters (fail early on invalid syntax)
@@ -1039,8 +987,9 @@ fn cmd_ask(
             e
         })?;
 
-    let ollama = embed::ollama::OllamaClient::new(ollama_url, embed_model);
-    let mut hs = search::HybridSearch::new(db, ollama.clone())?;
+    let client = embed::make_client(llm)?;
+    let mut hs = search::HybridSearch::new(db, client)?;
+    let gen_client = embed::make_client(llm)?;
 
     if !matches!(format, OutputFormat::Json) {
         println!("\n❓ Pregunta: '{}'", query);
@@ -1066,9 +1015,12 @@ fn cmd_ask(
     let results = match hs.hybrid_search(query, k, depth, alpha, min_weight, notes_only, &filters) {
         Ok(r) => r,
         Err(e) => {
-            if ollama.health_check().is_err() {
-                eprintln!("⚠️  Ollama no disponible: no se pudo recuperar contexto.");
-                eprintln!("⚠️  answer generation skipped; is Ollama running?");
+            if gen_client.health_check().is_err() {
+                eprintln!(
+                    "⚠️  Backend '{}' no disponible: no se pudo recuperar contexto.",
+                    llm.provider
+                );
+                eprintln!("⚠️  answer generation skipped; is the LLM backend running?");
                 if matches!(format, OutputFormat::Json) {
                     println!(
                         "{}",
@@ -1103,15 +1055,15 @@ fn cmd_ask(
     };
 
     // ---- Generation with graceful degradation ----
-    let generated = if ollama.health_check().is_err() {
+    let generated = if gen_client.health_check().is_err() {
         None
     } else {
         crate::community::search::answer_query(
-            &ollama,
+            gen_client.as_ref(),
             query,
             &results,
             &community_embeddings,
-            summary_model,
+            &llm.summary_model,
             &opts,
         )
         .ok()
@@ -1139,7 +1091,7 @@ fn cmd_ask(
                 println!("\n🧠 RESULTADOS DE RETRIEVAL\n{}", "─".repeat(50));
                 display_results(&results, format, false);
             }
-            eprintln!("⚠️  answer generation skipped; is Ollama running?");
+            eprintln!("⚠️  answer generation skipped; is the LLM backend running?");
         }
     }
 
@@ -1209,8 +1161,9 @@ fn cmd_similar(
             e
         })?;
 
-    let ollama = embed::ollama::OllamaClient::new(&cfg.ollama_url, &cfg.embed_model);
-    let mut hs = search::HybridSearch::new(db, ollama.clone())?;
+    let llm = embed::LlmConfig::from_graphrag(cfg);
+    let client = embed::make_client(&llm)?;
+    let mut hs = search::HybridSearch::new(db, client)?;
 
     if let Some(lbl) = &label {
         if !matches!(format, OutputFormat::Json) {
@@ -1264,18 +1217,14 @@ fn cmd_community_detect(db: &str, resolution: f64) -> Result<()> {
     }
 }
 
-fn cmd_community_summarize(
-    db: &str,
-    ollama_url: &str,
-    summary_model: &str,
-    embed_model: &str,
-) -> Result<()> {
-    println!("📝 Resumiendo comunidades con '{}'...", summary_model);
+fn cmd_community_summarize(db: &str, llm: &embed::LlmConfig) -> Result<()> {
+    println!("📝 Resumiendo comunidades con '{}'...", llm.summary_model);
+    let client = embed::make_client(llm)?;
     match crate::community::summarize::summarize_all_communities(
         db,
-        ollama_url,
-        summary_model,
-        embed_model,
+        client.as_ref(),
+        &llm.summary_model,
+        &llm.embed_model,
     ) {
         Ok((count, tokens)) => {
             if count == 0 {
@@ -1436,9 +1385,9 @@ fn cmd_community_list(
     Ok(())
 }
 
-fn cmd_graph(label: &str, db: &str, depth: i32) -> Result<()> {
-    let ollama = embed::ollama::OllamaClient::new("http://localhost:11434", "nomic-embed-text");
-    let hs = search::HybridSearch::new(db, ollama)?;
+fn cmd_graph(label: &str, db: &str, depth: i32, llm: &embed::LlmConfig) -> Result<()> {
+    let client = embed::make_client(llm)?;
+    let hs = search::HybridSearch::new(db, client)?;
 
     let neighbors = match hs.graph_only(label, depth) {
         Ok(n) => n,
@@ -1470,9 +1419,10 @@ fn cmd_fts(
     notes_only: bool,
     format: &OutputFormat,
     no_content: bool,
+    llm: &embed::LlmConfig,
 ) -> Result<()> {
-    let ollama = embed::ollama::OllamaClient::new("http://localhost:11434", "nomic-embed-text");
-    let hs = search::HybridSearch::new(db, ollama)?;
+    let client = embed::make_client(llm)?;
+    let hs = search::HybridSearch::new(db, client)?;
 
     if !matches!(format, OutputFormat::Json) {
         println!("📄 BÚSQUEDA FTS5: '{}'", query);
@@ -1511,9 +1461,9 @@ fn cmd_path(from: &str, to: &str, db: &str, max_depth: i32) -> Result<()> {
     Ok(())
 }
 
-fn cmd_seed(db: &str, ollama_url: &str, embed_model: &str) -> Result<()> {
+fn cmd_seed(db: &str, llm: &embed::LlmConfig) -> Result<()> {
     println!("🌱 Generando base de datos de demostración...");
-    seed::demo_data::create_demo_db(db, ollama_url, embed_model)?;
+    seed::demo_data::create_demo_db_with_llm(db, llm)?;
     println!("\n💡 Ejemplos de uso:");
     println!(
         "   graphrag search \"seguridad en contenedores\" --db {}",
@@ -1529,9 +1479,9 @@ fn cmd_seed(db: &str, ollama_url: &str, embed_model: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_stats(db: &str) -> Result<()> {
-    let ollama = embed::ollama::OllamaClient::new("http://localhost:11434", "nomic-embed-text");
-    let hs = search::HybridSearch::new(db, ollama)?;
+fn cmd_stats(db: &str, llm: &embed::LlmConfig) -> Result<()> {
+    let client = embed::make_client(llm)?;
+    let hs = search::HybridSearch::new(db, client)?;
     let stats = hs.stats()?;
     println!("{}", stats);
     Ok(())
@@ -1846,15 +1796,14 @@ mod tests {
         crate::seed::demo_data::create_demo_db(&db, "http://localhost:11434", "bge-m3:latest")
             .expect("seed demo db");
 
+        let llm = embed::LlmConfig::from_graphrag(&config::GraphRagConfig::default());
         let res = cmd_search(
             "nginx",
             &db,
             3,
             2,
             0.7,
-            "http://localhost:11434",
-            "bge-m3:latest",
-            "llama3.2:3b",
+            &llm,
             None,
             false,
             &[],

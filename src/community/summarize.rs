@@ -13,7 +13,7 @@ use rusqlite::Connection;
 
 use crate::db::communities;
 use crate::db::schema;
-use crate::embed::ollama::OllamaClient;
+use crate::embed::LlmClient;
 use crate::vector::vector_to_blob;
 
 // ---------------------------------------------------------------------------
@@ -86,7 +86,7 @@ Respond in the following JSON format only:
 /// parses the structured JSON response. Retries once if parsing fails.
 #[allow(dead_code)]
 pub fn summarize_community(
-    client: &OllamaClient,
+    client: &dyn LlmClient,
     conn: &Connection,
     community_id: i64,
     summary_model: &str,
@@ -213,10 +213,9 @@ pub fn summarize_community(
 /// the summary, and persists to the database.
 ///
 /// Returns `(total_summaries, total_tokens)`.
-#[allow(dead_code)]
 pub fn summarize_all_communities(
     db_path: &str,
-    ollama_url: &str,
+    client: &dyn LlmClient,
     summary_model: &str,
     embed_model: &str,
 ) -> Result<(usize, i64)> {
@@ -242,7 +241,6 @@ pub fn summarize_all_communities(
         return Ok((0, 0));
     }
 
-    let client = OllamaClient::new(ollama_url, embed_model);
     let total = to_summarize.len();
     let mut total_tokens: i64 = 0;
 
@@ -258,7 +256,7 @@ pub fn summarize_all_communities(
         let community_id = community.id;
         let label = &community.label;
 
-        match summarize_community(&client, &conn, community_id, summary_model) {
+        match summarize_community(client, &conn, community_id, summary_model) {
             Ok(result) => {
                 // Embed the summary text
                 let embedding = match client.embed(&result.summary) {
@@ -377,6 +375,7 @@ mod tests {
     use super::*;
     use crate::db::communities::Community;
     use crate::db::schema::init_db;
+    use crate::embed::ollama::OllamaClient;
 
     /// Open an in-memory database and initialise the schema.
     fn setup_db() -> Connection {
@@ -608,7 +607,7 @@ mod tests {
 
         let (count, tokens) = summarize_all_communities(
             &db_path,
-            "http://localhost:11434",
+            &OllamaClient::new("http://localhost:11434", "nomic-embed-text"),
             "llama3.2:3b",
             "nomic-embed-text",
         )
@@ -655,7 +654,7 @@ mod tests {
 
         let (count, tokens) = summarize_all_communities(
             &db_path,
-            "http://localhost:11434",
+            &OllamaClient::new("http://localhost:11434", "nomic-embed-text"),
             "llama3.2:3b",
             "nomic-embed-text",
         )
@@ -756,7 +755,7 @@ mod tests {
         // Point at an unreachable port: the early return must not call Ollama.
         let (count, tokens) = summarize_all_communities(
             &db_path,
-            "http://127.0.0.1:1",
+            &OllamaClient::new("http://127.0.0.1:1", "nomic-embed-text"),
             "llama3.2:3b",
             "nomic-embed-text",
         )
