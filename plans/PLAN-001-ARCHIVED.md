@@ -2,7 +2,7 @@
 
 ## Estado
 
-**En curso** — abierto el 2026-12-05. Change: `openspec/changes/openai-compatible-backend`.
+**Completado** el 2026-12-05. Issue: `atareao/graphrag#33` · PR: #34. Change archivado: `openspec/changes/archive/2026-12-05-openai-compatible-backend`.
 
 ## Contexto
 
@@ -33,10 +33,10 @@ Añadir un backend OpenAI-compatible (`/v1/embeddings`, `/v1/chat/completions`, 
 
 - [x] 1. Issue #33 y change OpenSpec.
 - [x] 2. RED: campos de config, andamiaje y 12 tests; 9 en rojo, 181 verdes, `cargo check` limpio.
-- [ ] 3. GREEN: `OpenAiClient` y `make_client`; 190 tests verdes.
-- [ ] 4. REFACTOR: llamadores por el trait; `cargo clippy -- -D warnings` y `cargo fmt --check`.
-- [ ] 5. Verificación real: `graphrag ask` contra `:9093` + `:9292` con Ollama parado.
-- [ ] 6. Doc, PR a `development`, archive del change y de este plan.
+- [x] 3. GREEN: `OpenAiClient` y `make_client`; 190 tests verdes.
+- [x] 4. REFACTOR: llamadores por el trait; `cargo clippy -- -D warnings` y `cargo fmt --check`.
+- [x] 5. Verificación real: `graphrag ask` contra `:9093` + `:9292` con Ollama parado.
+- [x] 6. Doc, PR a `development`, archive del change y de este plan.
 
 ## Verificación
 
