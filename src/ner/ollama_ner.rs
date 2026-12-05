@@ -3,6 +3,7 @@ use log::debug;
 use serde::{Deserialize, Serialize};
 
 use crate::chunking::slugify;
+use crate::embed::LlmClient;
 
 /// Una entidad extraída del texto
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,16 +275,19 @@ Text:
     Ok(entities)
 }
 
-/// Extrae entidades de MÚLTIPLES textos (chunks) en una SOLA llamada a Ollama.
+/// Extrae entidades de MÚLTIPLES textos (chunks) en una SOLA llamada al LLM.
 ///
 /// Envía todos los textos separados por marcadores `---SECTION N---` y pide
 /// al modelo que incluya un campo `"section"` en cada entidad. Luego agrupa
 /// las entidades por sección en un `Vec<Vec<Entity>>`.
 ///
+/// Usa el trait [`LlmClient`], así funciona con Ollama y con la API compatible
+/// OpenAI; se pide `format = Some("json")` para activar el modo JSON del backend.
+///
 /// # Argumentos
 ///
-/// * `ollama_url` — URL del servidor Ollama.
-/// * `model` — Nombre del modelo Ollama.
+/// * `client` — Cliente LLM resuelto.
+/// * `model` — Nombre del modelo a usar para la extracción.
 /// * `texts` — Slice de textos (chunks) a procesar.
 /// * `labels` — Categorías de entidades a extraer.
 ///
@@ -293,7 +297,7 @@ Text:
 /// el índice 1 al segundo, etc. Si un texto no tiene entidades, su vector
 /// estará vacío.
 pub fn extract_entities_batch(
-    ollama_url: &str,
+    client: &dyn LlmClient,
     model: &str,
     texts: &[&str],
     labels: &[&str],
@@ -335,7 +339,7 @@ Text:
 
     let prompt = prompt_parts.join("\n");
 
-    let raw = call_ollama(ollama_url, model, &prompt)?;
+    let raw = client.generate(&prompt, model, Some("json"))?;
 
     if raw.is_empty() {
         return Ok(texts.iter().map(|_| Vec::new()).collect());
@@ -550,5 +554,80 @@ mod tests {
             parse_entities_json(r#"{"results":[{"label":"Go","type":"language","score":0.8}]}"#);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].get("label").and_then(|v| v.as_str()), Some("Go"));
+    }
+
+    // --- extract_entities_batch ahora va por el trait `LlmClient` ---
+
+    /// Doble de `LlmClient` que devuelve una respuesta enlatada y registra las
+    /// llamadas a `generate` (prompt y formato) para poder inspeccionarlas.
+    struct FakeLlm {
+        response: String,
+        calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl FakeLlm {
+        fn new(response: &str) -> Self {
+            Self {
+                response: response.to_string(),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LlmClient for FakeLlm {
+        fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
+
+        fn batch_embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| Vec::new()).collect())
+        }
+
+        fn generate(&self, prompt: &str, _model: &str, format: Option<&str>) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("lock de llamadas")
+                .push((prompt.to_string(), format.map(str::to_string)));
+            Ok(self.response.clone())
+        }
+
+        fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn embedding_dimension(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn test_extract_entities_batch_uses_generate_with_json_format() {
+        // Respuesta con prosa y fences alrededor del JSON: el parseo debe
+        // seguir tolerando texto extra.
+        let fake = FakeLlm::new(
+            r#"Aquí tienes las entidades:
+```json
+[
+  {"label":"Python","type":"programming language","score":0.9,"section":1},
+  {"label":"FastAPI","type":"framework","score":0.8,"section":1},
+  {"label":"SQLite","type":"database","score":0.7,"section":2}
+]
+```"#,
+        );
+
+        let texts = ["Python y FastAPI", "SQLite"];
+        let result = extract_entities_batch(&fake, "llama3.2:3b", &texts, DEFAULT_LABELS)
+            .expect("extract_entities_batch debe funcionar");
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].len(), 2, "sección 1 con dos entidades");
+        assert_eq!(result[1].len(), 1, "sección 2 con una entidad");
+        assert_eq!(result[1][0].label, "SQLite");
+
+        let calls = fake.calls.lock().expect("lock de llamadas");
+        assert_eq!(calls.len(), 1, "una sola llamada a generate");
+        assert_eq!(calls[0].1.as_deref(), Some("json"));
+        assert!(calls[0].0.contains("---SECTION 1---"));
+        assert!(calls[0].0.contains("---SECTION 2---"));
     }
 }

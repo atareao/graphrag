@@ -20,7 +20,7 @@
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::embed::ollama::OllamaClient;
+use crate::embed::LlmClient;
 use crate::search::hybrid::SearchResult;
 use crate::vector;
 
@@ -162,7 +162,7 @@ pub fn build_rag_prompt(
 /// An [`AnswerResult`] with the generated answer and the deduplicated source
 /// list. With empty `results` the answer is `"No relevant information found."`.
 pub fn answer_query(
-    ollama: &OllamaClient,
+    ollama: &dyn LlmClient,
     query: &str,
     results: &[SearchResult],
     community_embeddings: &[(i64, Vec<f32>, String, String)],
@@ -325,6 +325,7 @@ fn build_answer_prompt(community_context: &str, chunk_evidence: &str, query: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embed::ollama::OllamaClient;
     use crate::graph::expand::Neighbor;
 
     /// Build a minimal SearchResult for testing.
@@ -725,7 +726,8 @@ mod tests {
             .expect("seed demo db");
 
         let ollama = OllamaClient::new("http://localhost:11434", "nomic-embed-text");
-        let mut hs = crate::search::HybridSearch::new(db, ollama.clone()).expect("hybrid search");
+        let mut hs =
+            crate::search::HybridSearch::new(db, ollama.clone().into()).expect("hybrid search");
         let results = hs
             .hybrid_search("nginx", 5, 2, 0.7, None, false, &[])
             .expect("hybrid_search");

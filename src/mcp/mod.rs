@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
 use crate::community;
+use crate::embed::{make_client, LlmConfig};
 use crate::graph;
 use crate::search::HybridSearch;
 
@@ -97,9 +98,30 @@ impl JsonRpcResponse {
 /// Estado compartido que reciben los handlers
 struct McpState {
     db_path: String,
-    ollama_url: String,
-    embed_model: String,
+    llm: LlmConfig,
     num_threads: usize,
+}
+
+impl McpState {
+    /// Configuración LLM con los overrides opcionales que llegan por argumentos
+    /// del tool MCP (`ollama_url` fuerza provider ollama).
+    fn llm_with_args(&self, args: &Value) -> LlmConfig {
+        let mut llm = self.llm.clone();
+        if let Some(url) = args.get("ollama_url").and_then(|v| v.as_str()) {
+            llm.provider = "ollama".to_string();
+            llm.ollama_url = url.to_string();
+        }
+        if let Some(model) = args.get("embed_model").and_then(|v| v.as_str()) {
+            llm.embed_model = model.to_string();
+        }
+        if let Some(model) = args.get("ner_model").and_then(|v| v.as_str()) {
+            llm.ner_model = model.to_string();
+        }
+        if let Some(model) = args.get("summary_model").and_then(|v| v.as_str()) {
+            llm.summary_model = model.to_string();
+        }
+        llm
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -345,9 +367,7 @@ fn handle_resources_read(req: &JsonRpcRequest, state: &McpState) -> JsonRpcRespo
     };
 
     let result = match uri {
-        "graphrag://stats" => {
-            handle_resource_stats(&state.db_path, &state.ollama_url, &state.embed_model)
-        }
+        "graphrag://stats" => handle_resource_stats(&state.db_path, &state.llm),
         "graphrag://nodes" => handle_resource_nodes(&state.db_path, None),
         "graphrag://notes" => handle_resource_nodes(&state.db_path, Some("note")),
         "graphrag://entities" => handle_resource_nodes(&state.db_path, Some("entity")),
@@ -450,27 +470,8 @@ fn handle_tool_build(args: &Value, state: &McpState) -> Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'repo' argument"))?;
 
-    let ner_model = args
-        .get("ner_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("llama3.2:3b");
-    let ollama_url = args
-        .get("ollama_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&state.ollama_url);
-    let embed_model = args
-        .get("embed_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&state.embed_model);
-
-    let stats = graph::build::build_graph(
-        repo,
-        &state.db_path,
-        ollama_url,
-        ner_model,
-        embed_model,
-        state.num_threads,
-    )?;
+    let llm = state.llm_with_args(args);
+    let stats = graph::build::build_graph_with_llm(repo, &state.db_path, &llm, state.num_threads)?;
     Ok(format!("✅ Grafo construido:\n{}", stats))
 }
 
@@ -497,8 +498,8 @@ fn handle_tool_search(args: &Value, state: &McpState) -> Result<String> {
         .transpose()?
         .unwrap_or_default();
 
-    let ollama = crate::embed::ollama::OllamaClient::new(&state.ollama_url, &state.embed_model);
-    let mut hs = HybridSearch::new(&state.db_path, ollama)?;
+    let client = make_client(&state.llm)?;
+    let mut hs = HybridSearch::new(&state.db_path, client)?;
 
     let results = hs.hybrid_search(query, k, depth, alpha, None, false, &filters)?;
 
@@ -547,8 +548,8 @@ fn handle_tool_fts(args: &Value, state: &McpState) -> Result<String> {
 
     let limit = args.get("limit").and_then(|v| v.as_f64()).unwrap_or(10.0) as usize;
 
-    let ollama = crate::embed::ollama::OllamaClient::new(&state.ollama_url, &state.embed_model);
-    let hs = HybridSearch::new(&state.db_path, ollama)?;
+    let client = make_client(&state.llm)?;
+    let hs = HybridSearch::new(&state.db_path, client)?;
     let results = hs.fts_search(query, limit, false)?;
 
     if results.is_empty() {
@@ -570,8 +571,8 @@ fn handle_tool_graph(args: &Value, state: &McpState) -> Result<String> {
 
     let depth = args.get("depth").and_then(|v| v.as_f64()).unwrap_or(2.0) as i32;
 
-    let ollama = crate::embed::ollama::OllamaClient::new(&state.ollama_url, &state.embed_model);
-    let hs = HybridSearch::new(&state.db_path, ollama)?;
+    let client = make_client(&state.llm)?;
+    let hs = HybridSearch::new(&state.db_path, client)?;
     let neighbors = hs.graph_only(label, depth)?;
 
     if neighbors.is_empty() {
@@ -620,14 +621,14 @@ fn handle_tool_path(args: &Value, state: &McpState) -> Result<String> {
 }
 
 fn handle_tool_stats(_args: &Value, state: &McpState) -> Result<String> {
-    let ollama = crate::embed::ollama::OllamaClient::new(&state.ollama_url, &state.embed_model);
-    let hs = HybridSearch::new(&state.db_path, ollama)?;
+    let client = make_client(&state.llm)?;
+    let hs = HybridSearch::new(&state.db_path, client)?;
     let stats = hs.stats()?;
     Ok(stats.to_string())
 }
 
 fn handle_tool_seed(_args: &Value, state: &McpState) -> Result<String> {
-    crate::seed::demo_data::create_demo_db(&state.db_path, &state.ollama_url, &state.embed_model)?;
+    crate::seed::demo_data::create_demo_db_with_llm(&state.db_path, &state.llm)?;
     Ok(format!("✅ Base de datos demo creada en {}", state.db_path))
 }
 
@@ -644,23 +645,13 @@ fn handle_tool_community_detect(args: &Value, state: &McpState) -> Result<String
 }
 
 fn handle_tool_community_summarize(args: &Value, state: &McpState) -> Result<String> {
-    let ollama_url = args
-        .get("ollama_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&state.ollama_url);
-    let summary_model = args
-        .get("summary_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("llama3.2:3b");
-    let embed_model = args
-        .get("embed_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&state.embed_model);
+    let llm = state.llm_with_args(args);
+    let client = make_client(&llm)?;
     let (count, tokens) = community::summarize::summarize_all_communities(
         &state.db_path,
-        ollama_url,
-        summary_model,
-        embed_model,
+        client.as_ref(),
+        &llm.summary_model,
+        &llm.embed_model,
     )?;
     if count == 0 {
         Ok("✅ Todas las comunidades ya tienen resumen".to_string())
@@ -680,25 +671,23 @@ fn handle_tool_search_answer(args: &Value, state: &McpState) -> Result<String> {
     let k = args.get("k").and_then(|v| v.as_f64()).unwrap_or(5.0) as usize;
     let depth = args.get("depth").and_then(|v| v.as_f64()).unwrap_or(2.0) as i32;
     let alpha = args.get("alpha").and_then(|v| v.as_f64()).unwrap_or(0.7);
-    let summary_model = args
-        .get("summary_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("llama3.2:3b");
+    let llm = state.llm_with_args(args);
 
-    let ollama = crate::embed::ollama::OllamaClient::new(&state.ollama_url, &state.embed_model);
-    let mut hs = HybridSearch::new(&state.db_path, ollama.clone())?;
+    let client = make_client(&llm)?;
+    let mut hs = HybridSearch::new(&state.db_path, client)?;
     let results = hs.hybrid_search(query, k, depth, alpha, None, false, &[])?;
 
     let conn = rusqlite::Connection::open(&state.db_path)?;
     let community_embeddings =
         crate::db::communities::load_all_community_embeddings(&conn).unwrap_or_default();
 
+    let gen_client = make_client(&llm)?;
     let answer = community::search::answer_query(
-        &ollama,
+        gen_client.as_ref(),
         query,
         &results,
         &community_embeddings,
-        summary_model,
+        &llm.summary_model,
         &community::search::AnswerOptions::default(),
     )?;
     Ok(answer.answer)
@@ -708,9 +697,9 @@ fn handle_tool_search_answer(args: &Value, state: &McpState) -> Result<String> {
 // Handlers de recursos
 // ---------------------------------------------------------------------------
 
-fn handle_resource_stats(db_path: &str, ollama_url: &str, embed_model: &str) -> Result<String> {
-    let ollama = crate::embed::ollama::OllamaClient::new(ollama_url, embed_model);
-    let hs = HybridSearch::new(db_path, ollama)?;
+fn handle_resource_stats(db_path: &str, llm: &LlmConfig) -> Result<String> {
+    let client = make_client(llm)?;
+    let hs = HybridSearch::new(db_path, client)?;
     let stats = hs.stats()?;
     Ok(json!({
         "nodes": stats.nodes,
@@ -910,16 +899,10 @@ fn dispatch(req: JsonRpcRequest, state: &McpState) -> JsonRpcResponse {
 ///
 /// Lee líneas JSON-RPC de stdin, las procesa y escribe la respuesta en stdout.
 /// El servidor se ejecuta hasta recibir EOF en stdin.
-pub fn run_server(
-    db_path: &str,
-    ollama_url: &str,
-    embed_model: &str,
-    num_threads: usize,
-) -> Result<()> {
+pub fn run_server(db_path: &str, llm: &LlmConfig, num_threads: usize) -> Result<()> {
     let state = McpState {
         db_path: db_path.to_string(),
-        ollama_url: ollama_url.to_string(),
-        embed_model: embed_model.to_string(),
+        llm: llm.clone(),
         num_threads,
     };
 

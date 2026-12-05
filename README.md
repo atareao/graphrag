@@ -239,15 +239,18 @@ Query "Python databases"
 # 1. Install
 cargo install graphrag-search
 
-# 2. Start Ollama and pull a model (required for AI features)
+# 2. Start a backend (Ollama by default, or any OpenAI-compatible server)
 ollama serve
 ollama pull nomic-embed-text   # embeddings used by seed and build
+# …o con provider = "openai" en ~/.config/graphrag/config.toml
+#   (ver docs/BACKEND.md)
 
-# 3. Populate demo data (44 nodes, ~113 edges) — requires Ollama
+# 3. Populate demo data (44 nodes, ~113 edges) — requires a backend
 graphrag seed demo.db
 
-# 4. Hybrid search over the demo (requires Ollama)
+# 4. Hybrid search over the demo (requires a backend)
 graphrag search "Python" demo.db -k 5
+Cómo configurar ambos proveedores: [docs/BACKEND.md](docs/BACKEND.md).
 
 # 5. Text search — exact keyword search over the demo
 graphrag fts "Python" demo.db

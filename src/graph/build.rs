@@ -14,7 +14,7 @@ use walkdir::WalkDir;
 use crate::chunking::{chunk_document, parse_frontmatter, slugify};
 use crate::db::keys::{node_key, note_key};
 use crate::db::schema;
-use crate::embed::ollama::OllamaClient;
+use crate::embed::LlmConfig;
 use crate::ner::{extract_entities_batch, Entity, DEFAULT_LABELS};
 use crate::vector;
 
@@ -111,20 +111,16 @@ pub fn collect_existing_hashes(conn: &Connection) -> Result<HashMap<String, (Str
 ///
 /// * `repo_path` — Ruta al directorio raíz con las notas `.md`.
 /// * `db_path` — Ruta al archivo SQLite de salida.
-/// * `ollama_url` — URL del servidor Ollama (ej. `http://localhost:11434`).
-/// * `ner_model` — Nombre del modelo Ollama para extracción de entidades.
-/// * `embed_model` — Nombre del modelo Ollama para embeddings (reservado).
+/// * `llm` — Configuración del backend LLM (Ollama o API compatible OpenAI).
 ///
 /// # Errores
 ///
 /// Devuelve `anyhow::Error` si el directorio no existe, no contiene archivos
 /// `.md`, o falla alguna operación de E/S o de base de datos.
-pub fn build_graph(
+pub fn build_graph_with_llm(
     repo_path: &str,
     db_path: &str,
-    ollama_url: &str,
-    ner_model: &str,
-    embed_model: &str,
+    llm: &LlmConfig,
     num_threads: usize,
 ) -> Result<BuildStats> {
     let repo = Path::new(repo_path);
@@ -300,9 +296,8 @@ pub fn build_graph(
     let stats_lock = &stats_lock;
     let existing = &existing;
     let db_path = &db_path;
-    let ollama_url = &ollama_url;
-    let ner_model = &ner_model;
-    let embed_model = &embed_model;
+    let ner_model = &llm.ner_model;
+    let embed_model = &llm.embed_model;
 
     // Directorios a saltar para relaciones estructurales
     let skip_dirs = ["notas", "muestra"];
@@ -641,12 +636,14 @@ pub fn build_graph(
                     let batch_entities = {
                         let mut result = None;
                         for attempt in 1..=3 {
-                            match extract_entities_batch(
-                                ollama_url,
-                                ner_model,
-                                &chunk_texts,
-                                labels,
-                            ) {
+                            match crate::embed::make_client(llm).and_then(|client| {
+                                extract_entities_batch(
+                                    client.as_ref(),
+                                    ner_model,
+                                    &chunk_texts,
+                                    labels,
+                                )
+                            }) {
                                 Ok(ents) => {
                                     result = Some(ents);
                                     break;
@@ -714,8 +711,9 @@ pub fn build_graph(
                             let embed_refs: Vec<&str> =
                                 embed_texts.iter().map(|s| s.as_str()).collect();
 
-                            let ollama = OllamaClient::new(ollama_url, embed_model);
-                            match ollama.batch_embed(&embed_refs) {
+                            let embedded = crate::embed::make_client(llm)
+                                .and_then(|client| client.batch_embed(&embed_refs));
+                            match embedded {
                                 Ok(embs) => chunks
                                     .iter()
                                     .zip(embs.iter())
@@ -732,13 +730,13 @@ pub fn build_graph(
                                     .collect(),
                                 Err(e) => {
                                     log::warn!(
-                                        "⚠️  Ollama embedding failed for {} (model '{}' at {}): {}. \
+                                        "⚠️  Embedding failed for {} (backend '{}', model '{}'): {}. \
                                          File processed without chunk embeddings — vector search \
                                          for this file's content will not work until embeddings \
                                          are available.",
                                         relative_str,
+                                        llm.provider,
                                         embed_model,
-                                        ollama_url,
                                         e
                                     );
                                     Vec::new()
@@ -939,6 +937,30 @@ pub fn prune_stale_notes(
     }
 
     Ok(pruned)
+}
+
+/// Shim para los tests existentes: construye un `LlmConfig` de Ollama a partir
+/// de URL/modelos y delega en [`build_graph_with_llm`].
+#[cfg(test)]
+pub fn build_graph(
+    repo_path: &str,
+    db_path: &str,
+    ollama_url: &str,
+    ner_model: &str,
+    embed_model: &str,
+    num_threads: usize,
+) -> Result<BuildStats> {
+    let llm = LlmConfig {
+        provider: "ollama".to_string(),
+        base_url: String::new(),
+        embed_base_url: String::new(),
+        api_key_env: String::new(),
+        ollama_url: ollama_url.to_string(),
+        embed_model: embed_model.to_string(),
+        summary_model: String::new(),
+        ner_model: ner_model.to_string(),
+    };
+    build_graph_with_llm(repo_path, db_path, &llm, num_threads)
 }
 
 #[cfg(test)]
