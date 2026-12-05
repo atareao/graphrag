@@ -3,6 +3,7 @@ use log::debug;
 use serde::{Deserialize, Serialize};
 
 use crate::chunking::slugify;
+use crate::embed::LlmClient;
 
 /// Una entidad extraída del texto
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +98,25 @@ struct OllamaResponse {
     thinking: String,
 }
 
+/// Aplana recursivamente cualquier nivel de arrays anidados presentes en
+/// `values`, preservando el orden y dejando los objetos (y demás valores no-array)
+/// tal cual.
+///
+/// Existe porque algunos modelos (p. ej. `llama3.2:3b`) envuelven el array de
+/// entidades en otro array (`[[{..}]]`). Sin aplanar, `raw_entities_to_entities`
+/// haría `.get("label")` sobre un array, obtendría `None` y descartaría todas las
+/// entidades de forma silenciosa.
+fn flatten_values(values: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut flat = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            serde_json::Value::Array(inner) => flat.extend(flatten_values(inner)),
+            other => flat.push(other),
+        }
+    }
+    flat
+}
+
 /// Parsea una respuesta JSON cruda de Ollama en un Vec de valores JSON.
 /// Intenta 3 estrategias: array directo, objeto con campo "entities"/"results", o regex.
 fn parse_entities_json(raw: &str) -> Vec<serde_json::Value> {
@@ -115,7 +135,7 @@ fn parse_entities_json(raw: &str) -> Vec<serde_json::Value> {
 
     // Intento 1: el LLM devolvió un array JSON directamente
     if let Ok(entities) = serde_json::from_str::<Vec<serde_json::Value>>(cleaned) {
-        return entities;
+        return flatten_values(entities);
     }
 
     // Intento 2: el LLM devolvió un objeto con campo "entities" o "results"
@@ -124,17 +144,21 @@ fn parse_entities_json(raw: &str) -> Vec<serde_json::Value> {
             .get("entities")
             .or_else(|| wrapper.get("results"))
             .and_then(|arr| serde_json::from_value::<Vec<serde_json::Value>>(arr.clone()).ok())
+            .map(flatten_values)
             .unwrap_or_default();
     }
 
-    // Intento 3: buscar un array JSON dentro del texto (modelos thinking o con markdown)
-    // Usamos (?s) para que . cruce saltos de línea
-    let re = regex::Regex::new(r"(?s)\[.*?\]").ok();
-    if let Some(re) = re {
-        if let Some(mat) = re.find(cleaned) {
-            let json_str = mat.as_str();
-            if let Ok(entities) = serde_json::from_str::<Vec<serde_json::Value>>(json_str) {
-                return entities;
+    // Intento 3: buscar un array JSON dentro del texto (modelos thinking o con markdown).
+    // Usamos `(?s)` para que `.` cruce saltos de línea. Se prueba primero el match
+    // lazy (el más pequeño); si no parsea —p. ej. un array anidado `[[{..}]]` embebido
+    // en prosa, donde el lazy captura `[[{..}]` desbalanceado— se reintenta con un
+    // match greedy que abarca hasta el último `]`.
+    for pattern in [r"(?s)\[.*?\]", r"(?s)\[.*\]"] {
+        if let Ok(re) = regex::Regex::new(pattern) {
+            if let Some(mat) = re.find(cleaned) {
+                if let Ok(entities) = serde_json::from_str::<Vec<serde_json::Value>>(mat.as_str()) {
+                    return flatten_values(entities);
+                }
             }
         }
     }
@@ -251,16 +275,19 @@ Text:
     Ok(entities)
 }
 
-/// Extrae entidades de MÚLTIPLES textos (chunks) en una SOLA llamada a Ollama.
+/// Extrae entidades de MÚLTIPLES textos (chunks) en una SOLA llamada al LLM.
 ///
 /// Envía todos los textos separados por marcadores `---SECTION N---` y pide
 /// al modelo que incluya un campo `"section"` en cada entidad. Luego agrupa
 /// las entidades por sección en un `Vec<Vec<Entity>>`.
 ///
+/// Usa el trait [`LlmClient`], así funciona con Ollama y con la API compatible
+/// OpenAI; se pide `format = Some("json")` para activar el modo JSON del backend.
+///
 /// # Argumentos
 ///
-/// * `ollama_url` — URL del servidor Ollama.
-/// * `model` — Nombre del modelo Ollama.
+/// * `client` — Cliente LLM resuelto.
+/// * `model` — Nombre del modelo a usar para la extracción.
 /// * `texts` — Slice de textos (chunks) a procesar.
 /// * `labels` — Categorías de entidades a extraer.
 ///
@@ -270,7 +297,7 @@ Text:
 /// el índice 1 al segundo, etc. Si un texto no tiene entidades, su vector
 /// estará vacío.
 pub fn extract_entities_batch(
-    ollama_url: &str,
+    client: &dyn LlmClient,
     model: &str,
     texts: &[&str],
     labels: &[&str],
@@ -312,7 +339,7 @@ Text:
 
     let prompt = prompt_parts.join("\n");
 
-    let raw = call_ollama(ollama_url, model, &prompt)?;
+    let raw = client.generate(&prompt, model, Some("json"))?;
 
     if raw.is_empty() {
         return Ok(texts.iter().map(|_| Vec::new()).collect());
@@ -418,5 +445,189 @@ mod tests {
         assert!(!DEFAULT_LABELS.is_empty());
         assert!(DEFAULT_LABELS.contains(&"technology"));
         assert!(DEFAULT_LABELS.contains(&"person"));
+    }
+
+    // --- fix-ner-nested-array: parseo robusto de arrays JSON anidados ---
+
+    #[test]
+    fn test_parse_json_nested_array_one_level() {
+        // Algunos modelos devuelven `[[{..}]]`: el array de entidades envuelto
+        // en otro array. Pre-fix `parse_entities_json` devolvía 1 elemento (el
+        // propio array anidado); era `raw_entities_to_entities` quien, al hacer
+        // `.get("label")` sobre un array, producía 0 entidades.
+        let parsed = parse_entities_json(r#"[[{"label":"Python","type":"language","score":0.9}]]"#);
+        assert_eq!(parsed.len(), 1);
+        assert!(
+            parsed[0].is_object(),
+            "el elemento debe ser un objeto, no un array"
+        );
+        assert_eq!(
+            parsed[0].get("label").and_then(|v| v.as_str()),
+            Some("Python")
+        );
+        let entities = raw_entities_to_entities(parsed.clone());
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].label, "Python");
+    }
+
+    #[test]
+    fn test_parse_json_deeply_nested_array() {
+        let parsed = parse_entities_json(r#"[[[{"label":"Rust","type":"language","score":0.9}]]]"#);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].get("label").and_then(|v| v.as_str()),
+            Some("Rust")
+        );
+    }
+
+    #[test]
+    fn test_parse_json_flat_array_regression() {
+        let parsed = parse_entities_json(
+            r#"[{"label":"Docker","type":"tool","score":0.8},{"label":"Linux","type":"os","score":0.7}]"#,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].get("label").and_then(|v| v.as_str()),
+            Some("Docker")
+        );
+        assert_eq!(
+            parsed[1].get("label").and_then(|v| v.as_str()),
+            Some("Linux")
+        );
+    }
+
+    #[test]
+    fn test_parse_json_wrapper_with_nested_array() {
+        let parsed = parse_entities_json(
+            r#"{"entities":[[{"label":"Redis","type":"database","score":0.8}]]}"#,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].get("label").and_then(|v| v.as_str()),
+            Some("Redis")
+        );
+    }
+
+    #[test]
+    fn test_parse_json_empty_or_no_json() {
+        assert!(parse_entities_json("").is_empty());
+        assert!(parse_entities_json("   ").is_empty());
+        assert!(parse_entities_json("no json here at all").is_empty());
+    }
+
+    #[test]
+    fn test_flatten_values_mixed_types_and_levels() {
+        let obj_a = serde_json::json!({"label":"A"});
+        let obj_b = serde_json::json!({"label":"B"});
+        let obj_c = serde_json::json!({"label":"C"});
+        let input = vec![
+            serde_json::Value::Array(vec![serde_json::Value::Array(vec![obj_a.clone()])]),
+            obj_b.clone(),
+            serde_json::Value::Array(vec![obj_c.clone()]),
+        ];
+        let flat = flatten_values(input);
+        assert_eq!(flat, vec![obj_a, obj_b, obj_c]);
+    }
+
+    #[test]
+    fn test_flatten_values_empty_is_empty() {
+        assert!(flatten_values(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn test_parse_json_nested_array_in_prose() {
+        // Estrategia 3 (regex): el match lazy captura `[[{..}]` (desbalanceado) y
+        // no parsea; debe reintentarse con un match greedy.
+        let parsed = parse_entities_json(
+            r#"Aquí van las entidades: [[{"label":"Docker","type":"tool","score":0.8}]] fin"#,
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].get("label").and_then(|v| v.as_str()),
+            Some("Docker")
+        );
+    }
+
+    #[test]
+    fn test_parse_json_wrapper_with_results_field() {
+        let parsed =
+            parse_entities_json(r#"{"results":[{"label":"Go","type":"language","score":0.8}]}"#);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].get("label").and_then(|v| v.as_str()), Some("Go"));
+    }
+
+    // --- extract_entities_batch ahora va por el trait `LlmClient` ---
+
+    /// Doble de `LlmClient` que devuelve una respuesta enlatada y registra las
+    /// llamadas a `generate` (prompt y formato) para poder inspeccionarlas.
+    struct FakeLlm {
+        response: String,
+        calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl FakeLlm {
+        fn new(response: &str) -> Self {
+            Self {
+                response: response.to_string(),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LlmClient for FakeLlm {
+        fn embed(&self, _text: &str) -> Result<Vec<f32>> {
+            Ok(Vec::new())
+        }
+
+        fn batch_embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| Vec::new()).collect())
+        }
+
+        fn generate(&self, prompt: &str, _model: &str, format: Option<&str>) -> Result<String> {
+            self.calls
+                .lock()
+                .expect("lock de llamadas")
+                .push((prompt.to_string(), format.map(str::to_string)));
+            Ok(self.response.clone())
+        }
+
+        fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn embedding_dimension(&self) -> usize {
+            0
+        }
+    }
+
+    #[test]
+    fn test_extract_entities_batch_uses_generate_with_json_format() {
+        // Respuesta con prosa y fences alrededor del JSON: el parseo debe
+        // seguir tolerando texto extra.
+        let fake = FakeLlm::new(
+            r#"Aquí tienes las entidades:
+```json
+[
+  {"label":"Python","type":"programming language","score":0.9,"section":1},
+  {"label":"FastAPI","type":"framework","score":0.8,"section":1},
+  {"label":"SQLite","type":"database","score":0.7,"section":2}
+]
+```"#,
+        );
+
+        let texts = ["Python y FastAPI", "SQLite"];
+        let result = extract_entities_batch(&fake, "llama3.2:3b", &texts, DEFAULT_LABELS)
+            .expect("extract_entities_batch debe funcionar");
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].len(), 2, "sección 1 con dos entidades");
+        assert_eq!(result[1].len(), 1, "sección 2 con una entidad");
+        assert_eq!(result[1][0].label, "SQLite");
+
+        let calls = fake.calls.lock().expect("lock de llamadas");
+        assert_eq!(calls.len(), 1, "una sola llamada a generate");
+        assert_eq!(calls[0].1.as_deref(), Some("json"));
+        assert!(calls[0].0.contains("---SECTION 1---"));
+        assert!(calls[0].0.contains("---SECTION 2---"));
     }
 }
